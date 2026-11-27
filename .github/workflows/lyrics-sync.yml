@@ -20,24 +20,30 @@ permissions:
 jobs:
   transcribe-and-embed:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v5
 
-      - name: Install Transcription & MP3 Tagging Tools
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Transcription, Vocal Separation & MP3 Tagging Tools
         run: |
           sudo apt-get update -y >/dev/null
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg >/dev/null
-          pip3 install --quiet --upgrade faster-whisper mutagen numpy --break-system-packages || pip3 install --quiet --upgrade faster-whisper mutagen numpy
+          pip install --quiet --upgrade faster-whisper mutagen numpy demucs
 
-      - name: Transcribe Audio, Sync Timestamps & Embed into MP3
+      - name: Isolate Vocals, Transcribe Full Duration & Embed into MP3
         env:
           OUT_NAME: ${{ inputs.output_name }}
           LANG_CODE: ${{ inputs.language }}
         run: |
           python3 - << 'EOF'
+          import glob
           import os
           import re
           import shutil
@@ -53,18 +59,44 @@ jobs:
               print("File input_audio.mp3 tidak ditemukan di repositori!")
               sys.exit(1)
 
-          out_stem = re.sub(r'[\\/*?:"<>|]+', "_", (os.environ.get("OUT_NAME") or "track_synced").strip())
+          out_stem = re.sub(r'[\/*?:"<>|]+', "_", (os.environ.get("OUT_NAME") or "track_synced").strip())
           out_stem = re.sub(r"\s+", "_", out_stem) or "track_synced"
           lang_raw = (os.environ.get("LANG_CODE") or "auto").strip().lower()
           lang_arg = None if lang_raw in ("", "auto") else lang_raw
 
-          # Pra-pemrosesan ringan ke WAV 16kHz mono agar transkripsi vokal lebih jernih & akurat
+          # 1. Pisahkan vokal dari musik latar (Demucs) agar lirik akurat di seluruh durasi lagu
+          vocal_source = src_mp3
+          demucs_out = "/tmp/demucs_out"
+          os.makedirs(demucs_out, exist_ok=True)
+          for sep_model in ("htdemucs_ft", "htdemucs"):
+              try:
+                  print(f">>> Memisahkan vokal dari instrumen (Demucs {sep_model}) ...")
+                  subprocess.run(
+                      [
+                          sys.executable, "-m", "demucs",
+                          "--two-stems=vocals",
+                          "-n", sep_model,
+                          "-o", demucs_out,
+                          src_mp3,
+                      ],
+                      check=True,
+                      timeout=1200,
+                  )
+                  found_vocals = glob.glob(os.path.join(demucs_out, "**", "vocals.wav"), recursive=True)
+                  if found_vocals and os.path.isfile(found_vocals[0]):
+                      vocal_source = found_vocals[0]
+                      print(f">>> Vokal berhasil dipisahkan ({sep_model}): {vocal_source}")
+                      break
+              except Exception as err:
+                  print(f"Peringatan {sep_model} gagal ({err}), mencoba fallback...")
+
+          # 2. Konversi ke WAV 16kHz mono PCM tanpa distorsi kompresor
           clean_wav = "/tmp/vocal_focus.wav"
           subprocess.run(
               [
-                  "ffmpeg", "-y", "-i", src_mp3,
+                  "ffmpeg", "-y", "-i", vocal_source,
                   "-vn", "-ac", "1", "-ar", "16000",
-                  "-af", "highpass=f=80,lowpass=f=7600,dynaudnorm=f=150:g=15",
+                  "-af", "highpass=f=75,lowpass=f=7800",
                   clean_wav,
               ],
               check=True,
@@ -72,9 +104,17 @@ jobs:
               stderr=subprocess.DEVNULL,
           )
 
-          # Muat model akurasi tinggi (large-v3-turbo dengan fallback medium)
+          with wave.open(clean_wav, "rb") as wf:
+              n_frames = wf.getnframes()
+              sr = wf.getframerate()
+              pcm_bytes = wf.readframes(n_frames)
+          audio_np = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+          total_dur_sec = n_frames / float(sr or 16000)
+          print(f">>> Durasi total audio: {total_dur_sec:.1f} detik")
+
+          # 3. Muat model akurasi tinggi (large-v3 prioritas untuk vokal/lagu, fallback large-v3-turbo / medium)
           model = None
-          for model_name in ("large-v3-turbo", "medium"):
+          for model_name in ("large-v3", "large-v3-turbo", "medium"):
               try:
                   print(f">>> Memuat model transkripsi: {model_name} ...")
                   model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
@@ -86,21 +126,27 @@ jobs:
               print("Gagal memuat model transkripsi!")
               sys.exit(1)
 
-          # Baca WAV 16kHz mono langsung ke array float32 agar bebas error PyAV/av.open
-          with wave.open(clean_wav, "rb") as wf:
-              pcm_bytes = wf.readframes(wf.getnframes())
-          audio_np = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+          lyric_prompt = (
+              "Lirik lagu bahasa Indonesia yang jelas dan akurat."
+              if lang_arg == "id"
+              else "Accurate song lyrics transcription."
+          )
 
+          # vad_filter=False agar bagian tengah/akhir lagu TIDAK terpotong oleh detektor bicara
           segments_gen, info = model.transcribe(
               audio_np,
               language=lang_arg,
-              beam_size=5,
-              best_of=5,
-              vad_filter=True,
-              vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 200},
+              beam_size=8,
+              best_of=8,
+              patience=1.5,
+              initial_prompt=lyric_prompt,
+              vad_filter=False,
               word_timestamps=True,
               condition_on_previous_text=False,
-              temperature=[0.0, 0.2, 0.4],
+              no_speech_threshold=0.65,
+              compression_ratio_threshold=2.2,
+              log_prob_threshold=-1.0,
+              temperature=[0.0, 0.2],
           )
 
           detected_lang = getattr(info, "language", "und") or "und"
@@ -112,16 +158,15 @@ jobs:
               rem = sec - (mins * 60)
               return f"[{mins:02d}:{rem:05.2f}]"
 
-          synced_entries = []  # list of (start_sec, text)
+          synced_entries = []
 
           for seg in segments_gen:
               seg_text = re.sub(r"\s+", " ", (seg.text or "").strip())
-              if not seg_text:
+              if not seg_text or len(seg_text) <= 1:
                   continue
 
               words = list(seg.words or [])
-              # Pecah baris panjang menjadi frasa natural berdasarkan timestamp kata
-              if words and (len(seg_text) > 68 or (seg.end - seg.start) > 6.5):
+              if words and (len(seg_text) > 64 or (seg.end - seg.start) > 6.0):
                   buf_words = []
                   buf_start = None
                   for w in words:
@@ -133,7 +178,7 @@ jobs:
                       buf_words.append(wt)
                       joined = " ".join(buf_words)
                       end_punct = wt.endswith((",", ".", "!", "?", ";"))
-                      if len(joined) >= 52 or (end_punct and len(joined) >= 24) or (float(w.end) - buf_start >= 5.0):
+                      if len(joined) >= 48 or (end_punct and len(joined) >= 20) or (float(w.end) - buf_start >= 4.5):
                           synced_entries.append((buf_start, joined))
                           buf_words = []
                           buf_start = None
@@ -147,7 +192,6 @@ jobs:
               print("Tidak ada lirik/vokal yang terdeteksi pada file audio ini!")
               sys.exit(1)
 
-          # Pastikan urutan kronologis dan tidak ada timestamp mundur
           synced_entries.sort(key=lambda x: x[0])
           lrc_lines = [f"{fmt_lrc_ts(ts)}{txt}" for ts, txt in synced_entries]
           lrc_content = "\n".join(lrc_lines) + "\n"
@@ -161,7 +205,6 @@ jobs:
           with open(out_lrc, "w", encoding="utf-8") as lf:
               lf.write(lrc_content)
 
-          # Sematkan lirik tersinkronisasi (SYLT + USLT ber-timestamp) ke tag ID3v2.3 MP3
           try:
               tags = ID3(out_mp3)
           except ID3NoHeaderError:
@@ -181,8 +224,8 @@ jobs:
               SYLT(
                   encoding=Encoding.UTF8,
                   lang=id3_lang,
-                  format=2,   # milidetik
-                  type=1,     # lirik
+                  format=2,
+                  type=1,
                   desc="",
                   text=sylt_pairs,
               )
@@ -197,7 +240,7 @@ jobs:
           )
           tags.save(out_mp3, v2_version=3)
 
-          print(f">>> Total baris lirik tersinkron: {len(synced_entries)}")
+          print(f">>> Total baris lirik tersinkron: {len(synced_entries)} (akhir di {synced_entries[-1][0]:.1f}s / {total_dur_sec:.1f}s)")
           print(f">>> Output MP3: {out_mp3}")
           print(f">>> Output LRC: {out_lrc}")
           EOF
