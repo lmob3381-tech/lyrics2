@@ -1,0 +1,206 @@
+name: MP3 Lyrics Transcriber & Sync Embedder
+
+on:
+  workflow_dispatch:
+    inputs:
+      output_name:
+        description: "Nama dasar file output tanpa ekstensi"
+        required: false
+        default: "track_synced"
+        type: string
+      language:
+        description: "Kode bahasa (auto, id, en, ja, ko, dll)"
+        required: false
+        default: "auto"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  transcribe-and-embed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Install Transcription & MP3 Tagging Tools
+        run: |
+          sudo apt-get update -y >/dev/null
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg >/dev/null
+          pip3 install --quiet --upgrade faster-whisper mutagen --break-system-packages || pip3 install --quiet --upgrade faster-whisper mutagen
+
+      - name: Transcribe Audio, Sync Timestamps & Embed into MP3
+        env:
+          OUT_NAME: ${{ inputs.output_name }}
+          LANG_CODE: ${{ inputs.language }}
+        run: |
+          python3 - << 'EOF'
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          from faster_whisper import WhisperModel
+          from mutagen.id3 import ID3, ID3NoHeaderError, SYLT, USLT, Encoding
+
+          src_mp3 = "input_audio.mp3"
+          if not os.path.isfile(src_mp3):
+              print("File input_audio.mp3 tidak ditemukan di repositori!")
+              sys.exit(1)
+
+          out_stem = re.sub(r'[\\/*?:"<>|]+', "_", (os.environ.get("OUT_NAME") or "track_synced").strip())
+          out_stem = re.sub(r"\s+", "_", out_stem) or "track_synced"
+          lang_raw = (os.environ.get("LANG_CODE") or "auto").strip().lower()
+          lang_arg = None if lang_raw in ("", "auto") else lang_raw
+
+          # Pra-pemrosesan ringan ke WAV 16kHz mono agar transkripsi vokal lebih jernih & akurat
+          clean_wav = "/tmp/vocal_focus.wav"
+          subprocess.run(
+              [
+                  "ffmpeg", "-y", "-i", src_mp3,
+                  "-vn", "-ac", "1", "-ar", "16000",
+                  "-af", "highpass=f=80,lowpass=f=7600,dynaudnorm=f=150:g=15",
+                  clean_wav,
+              ],
+              check=True,
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+          )
+
+          # Muat model akurasi tinggi (large-v3-turbo dengan fallback medium)
+          model = None
+          for model_name in ("large-v3-turbo", "medium"):
+              try:
+                  print(f">>> Memuat model transkripsi: {model_name} ...")
+                  model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
+                  break
+              except Exception as err:
+                  print(f"Peringatan gagal memuat {model_name}: {err}")
+
+          if model is None:
+              print("Gagal memuat model transkripsi!")
+              sys.exit(1)
+
+          segments_gen, info = model.transcribe(
+              clean_wav,
+              language=lang_arg,
+              beam_size=5,
+              best_of=5,
+              vad_filter=True,
+              vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 200},
+              word_timestamps=True,
+              condition_on_previous_text=False,
+              temperature=[0.0, 0.2, 0.4],
+          )
+
+          detected_lang = getattr(info, "language", "und") or "und"
+          print(f">>> Bahasa terdeteksi: {detected_lang} (prob={getattr(info, 'language_probability', 0.0):.2f})")
+
+          def fmt_lrc_ts(sec: float) -> str:
+              sec = max(0.0, float(sec))
+              mins = int(sec // 60)
+              rem = sec - (mins * 60)
+              return f"[{mins:02d}:{rem:05.2f}]"
+
+          synced_entries = []  # list of (start_sec, text)
+
+          for seg in segments_gen:
+              seg_text = re.sub(r"\s+", " ", (seg.text or "").strip())
+              if not seg_text:
+                  continue
+
+              words = list(seg.words or [])
+              # Pecah baris panjang menjadi frasa natural berdasarkan timestamp kata
+              if words and (len(seg_text) > 68 or (seg.end - seg.start) > 6.5):
+                  buf_words = []
+                  buf_start = None
+                  for w in words:
+                      wt = (w.word or "").strip()
+                      if not wt:
+                          continue
+                      if buf_start is None:
+                          buf_start = float(w.start)
+                      buf_words.append(wt)
+                      joined = " ".join(buf_words)
+                      end_punct = wt.endswith((",", ".", "!", "?", ";"))
+                      if len(joined) >= 52 or (end_punct and len(joined) >= 24) or (float(w.end) - buf_start >= 5.0):
+                          synced_entries.append((buf_start, joined))
+                          buf_words = []
+                          buf_start = None
+                  if buf_words and buf_start is not None:
+                      synced_entries.append((buf_start, " ".join(buf_words)))
+              else:
+                  start_t = float(words[0].start) if words else float(seg.start)
+                  synced_entries.append((start_t, seg_text))
+
+          if not synced_entries:
+              print("Tidak ada lirik/vokal yang terdeteksi pada file audio ini!")
+              sys.exit(1)
+
+          # Pastikan urutan kronologis dan tidak ada timestamp mundur
+          synced_entries.sort(key=lambda x: x[0])
+          lrc_lines = [f"{fmt_lrc_ts(ts)}{txt}" for ts, txt in synced_entries]
+          lrc_content = "\n".join(lrc_lines) + "\n"
+
+          out_dir = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "lyrics_out")
+          os.makedirs(out_dir, exist_ok=True)
+          out_mp3 = os.path.join(out_dir, f"{out_stem}.mp3")
+          out_lrc = os.path.join(out_dir, f"{out_stem}.lrc")
+
+          shutil.copy2(src_mp3, out_mp3)
+          with open(out_lrc, "w", encoding="utf-8") as lf:
+              lf.write(lrc_content)
+
+          # Sematkan lirik tersinkronisasi (SYLT + USLT ber-timestamp) ke tag ID3v2.3 MP3
+          try:
+              tags = ID3(out_mp3)
+          except ID3NoHeaderError:
+              tags = ID3()
+
+          tags.delall("SYLT")
+          tags.delall("USLT")
+
+          iso_lang_map = {
+              "id": "ind", "en": "eng", "ja": "jpn", "ko": "kor",
+              "ms": "msa", "zh": "zho", "es": "spa", "fr": "fra", "de": "deu",
+          }
+          id3_lang = iso_lang_map.get(detected_lang[:2].lower(), "eng")
+
+          sylt_pairs = [(txt, max(0, int(round(ts * 1000)))) for ts, txt in synced_entries]
+          tags.add(
+              SYLT(
+                  encoding=Encoding.UTF8,
+                  lang=id3_lang,
+                  format=2,   # milidetik
+                  type=1,     # lirik
+                  desc="",
+                  text=sylt_pairs,
+              )
+          )
+          tags.add(
+              USLT(
+                  encoding=Encoding.UTF8,
+                  lang=id3_lang,
+                  desc="",
+                  text=lrc_content,
+              )
+          )
+          tags.save(out_mp3, v2_version=3)
+
+          print(f">>> Total baris lirik tersinkron: {len(synced_entries)}")
+          print(f">>> Output MP3: {out_mp3}")
+          print(f">>> Output LRC: {out_lrc}")
+          EOF
+
+      - name: Upload Synced MP3 & LRC Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: synced-lyrics-mp3
+          path: |
+            ${{ runner.temp }}/lyrics_out/*.mp3
+            ${{ runner.temp }}/lyrics_out/*.lrc
+          retention-days: 3
+          if-no-files-found: error
