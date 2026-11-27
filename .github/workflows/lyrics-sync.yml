@@ -30,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update -y >/dev/null
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg >/dev/null
-          pip3 install --quiet --upgrade faster-whisper mutagen --break-system-packages || pip3 install --quiet --upgrade faster-whisper mutagen
+          pip3 install --quiet --upgrade faster-whisper mutagen numpy --break-system-packages || pip3 install --quiet --upgrade faster-whisper mutagen numpy
 
       - name: Transcribe Audio, Sync Timestamps & Embed into MP3
         env:
@@ -43,6 +43,8 @@ jobs:
           import shutil
           import subprocess
           import sys
+          import wave
+          import numpy as np
           from faster_whisper import WhisperModel
           from mutagen.id3 import ID3, ID3NoHeaderError, SYLT, USLT, Encoding
 
@@ -84,8 +86,13 @@ jobs:
               print("Gagal memuat model transkripsi!")
               sys.exit(1)
 
+          # Baca WAV 16kHz mono langsung ke array float32 agar bebas error PyAV/av.open
+          with wave.open(clean_wav, "rb") as wf:
+              pcm_bytes = wf.readframes(wf.getnframes())
+          audio_np = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+
           segments_gen, info = model.transcribe(
-              clean_wav,
+              audio_np,
               language=lang_arg,
               beam_size=5,
               best_of=5,
